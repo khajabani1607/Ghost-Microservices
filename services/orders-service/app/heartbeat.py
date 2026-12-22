@@ -3,15 +3,14 @@ import logging
 import time
 
 import httpx
-from sqlalchemy import text
 
+from . import db
 from .config import settings
-from .db import engine
 
 logger = logging.getLogger(f"{settings.service_name}.heartbeat")
 
 
-async def register() -> None:
+async def register() -> None: #egisters itself on startup
     async with httpx.AsyncClient(timeout=5) as client:
         for _ in range(30):
             try:
@@ -26,10 +25,9 @@ async def register() -> None:
         logger.error("could not register with ghost-api after retries")
 
 
-async def _db_ping_latency_ms() -> float:
+async def _db_ping_latency_ms() -> float: #measure its own speed to ping the database and report it to ghost-api
     start = time.perf_counter()
-    async with engine.connect() as conn:
-        await conn.execute(text("SELECT 1"))
+    await db.ping()  # MongoDB's equivalent of "SELECT 1": a full round trip, no data touched
     return (time.perf_counter() - start) * 1000
 
 

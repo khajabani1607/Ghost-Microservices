@@ -2,7 +2,8 @@ from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
-    database_url: str = "postgresql+asyncpg://ghost:ghost@postgres:5432/orders"
+    mongo_url: str = "mongodb://ghost:ghost@mongo:27017/?authSource=admin"
+    mongo_db: str = "orders"
     service_name: str = "orders-service"
     depends_on: str = "payment-service,inventory-service"
     ghost_api_url: str = "http://ghost-api:8000"

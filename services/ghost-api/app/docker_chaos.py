@@ -16,6 +16,7 @@ _client: docker.DockerClient | None = None
 # fails for the outage window; there's nothing simulated about the failure it produces.
 INFRA_CONTAINERS = {
     "postgres": "ghost-postgres",
+    "mongo": "ghost-mongo",
     "rabbitmq": "ghost-rabbitmq",
     "redis": "ghost-redis",
     "kafka": "ghost-kafka",

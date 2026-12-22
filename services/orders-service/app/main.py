@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import rabbitmq
 from .config import settings
-from .db import ensure_schema
+from .db import client, ensure_indexes
 from .events import HANDLERS, ROUTING_KEYS
 from .heartbeat import run_heartbeat_loop
 from .routers import orders
@@ -20,7 +20,7 @@ _tasks: list[asyncio.Task] = []
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await ensure_schema()
+    await ensure_indexes()
     _tasks.append(asyncio.create_task(run_heartbeat_loop()))
     _tasks.append(asyncio.create_task(rabbitmq.consume(ROUTING_KEYS, HANDLERS)))
     logger.info("%s ready", settings.service_name)
@@ -28,6 +28,7 @@ async def lifespan(app: FastAPI):
     for task in _tasks:
         task.cancel()
     await asyncio.gather(*_tasks, return_exceptions=True)
+    client.close()
 
 
 app = FastAPI(title=settings.service_name, lifespan=lifespan)
