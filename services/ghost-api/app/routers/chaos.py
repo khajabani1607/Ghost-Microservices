@@ -28,7 +28,7 @@ async def chaos():
 
 @router.post("/infra", response_model=ChaosOut)
 async def infra_chaos(
-    target: str = Query(..., description="postgres | rabbitmq | redis | kafka"),
+    target: str = Query(..., description="postgres | mongo | rabbitmq | redis | kafka"),
     seconds: int = Query(default=10, ge=3, le=120),
 ):
     """Stops a real shared infrastructure container for `seconds`. Every service depending on

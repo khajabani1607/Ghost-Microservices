@@ -9,7 +9,8 @@
     <div class="fault-grid">
       <button @click="trigger404" :disabled="busy">Hit missing order → 404</button>
       <button @click="triggerValidation" :disabled="busy">Submit empty order → 422</button>
-      <button class="danger" @click="triggerDbOutage" :disabled="busy">Stop database (10s)</button>
+      <button class="danger" @click="triggerDbOutage" :disabled="busy">Stop Postgres (10s)</button>
+      <button class="danger" @click="triggerMongoOutage" :disabled="busy">Stop MongoDB (10s)</button>
       <button class="danger" @click="triggerBrokerOutage" :disabled="busy">Stop message broker (10s)</button>
     </div>
   </div>
@@ -47,6 +48,24 @@ async function triggerDbOutage() {
       title: 'Postgres stopped',
       message: 'Every service sharing it will fail real requests for ~10s, then it recovers on its own.',
       ttl: 5000,
+    })
+  } catch {
+    // failure toast already shown
+  } finally {
+    setTimeout(() => (busy.value = false), 2000)
+  }
+}
+
+async function triggerMongoOutage() {
+  busy.value = true
+  try {
+    await api.triggerInfraChaos('mongo', 10)
+    pushToast({
+      type: 'warning',
+      title: 'MongoDB stopped',
+      message:
+        "Orders can't be read or written for ~10s and orders-service's heartbeat check fails while it's down. Payments and inventory (on Postgres) keep working.",
+      ttl: 6000,
     })
   } catch {
     // failure toast already shown

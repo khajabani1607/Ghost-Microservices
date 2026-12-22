@@ -1,11 +1,8 @@
 import logging
 
-from sqlalchemy import select
-
 from . import rabbitmq
 from .config import settings
-from .db import SessionLocal
-from .models import Order
+from .db import apply_change
 
 logger = logging.getLogger(f"{settings.service_name}.events")
 
@@ -14,39 +11,36 @@ logger = logging.getLogger(f"{settings.service_name}.events")
 # to order.payment_confirmed, which this service publishes once payment.processed comes back.
 ROUTING_KEYS = ["payment.processed", "payment.failed", "inventory.reserved", "inventory.out_of_stock", "payment.refunded"]
 
-
-async def _load_order(session, order_id: int) -> Order | None:
-    return (await session.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
+# Each handler is a single atomic Mongo update (apply_change): it sets the order's new state and
+# appends the step to the order's status_history together, so the dashboard can show exactly when
+# each saga step happened. Returns None (and the handler stops) if the order no longer exists.
 
 
 async def handle_payment_processed(body: dict) -> None:
-    async with SessionLocal() as session:
-        order = await _load_order(session, body["order_id"])
-        if order is None:
-            return
-        order.payment_status = "ok"
-        order.payment_id = body.get("payment_id")
-        order.status = "payment_confirmed"
-        await session.commit()
-        await session.refresh(order)
-        logger.info("order %s payment confirmed, requesting inventory reservation", order.id)
+    order = await apply_change(
+        body["order_id"],
+        "payment.processed",
+        {"payment_status": "ok", "payment_id": body.get("payment_id"), "status": "payment_confirmed"},
+    )
+    if order is None:
+        return
+    logger.info("order %s payment confirmed, requesting inventory reservation", order["_id"])
 
     await rabbitmq.publish(
-        "order.payment_confirmed", {"order_id": order.id, "items": order.items}
+        "order.payment_confirmed", {"order_id": order["_id"], "items": order["items"]}
     )
     await rabbitmq.publish(
-        "order.updated", {"order_id": order.id, "status": order.status, "payment_status": order.payment_status}
+        "order.updated",
+        {"order_id": order["_id"], "status": order["status"], "payment_status": order["payment_status"]},
     )
 
 
 async def handle_payment_failed(body: dict) -> None:
-    async with SessionLocal() as session:
-        order = await _load_order(session, body["order_id"])
-        if order is None:
-            return
-        order.payment_status = "failed"
-        order.status = "cancelled"
-        await session.commit()
+    order = await apply_change(
+        body["order_id"], "payment.failed", {"payment_status": "failed", "status": "cancelled"}
+    )
+    if order is None:
+        return
 
     await rabbitmq.publish(
         "order.updated", {"order_id": body["order_id"], "status": "cancelled", "payment_status": "failed"}
@@ -54,13 +48,11 @@ async def handle_payment_failed(body: dict) -> None:
 
 
 async def handle_inventory_reserved(body: dict) -> None:
-    async with SessionLocal() as session:
-        order = await _load_order(session, body["order_id"])
-        if order is None:
-            return
-        order.inventory_status = "ok"
-        order.status = "confirmed"
-        await session.commit()
+    order = await apply_change(
+        body["order_id"], "inventory.reserved", {"inventory_status": "ok", "status": "confirmed"}
+    )
+    if order is None:
+        return
 
     await rabbitmq.publish(
         "order.updated", {"order_id": body["order_id"], "status": "confirmed", "inventory_status": "ok"}
@@ -68,31 +60,26 @@ async def handle_inventory_reserved(body: dict) -> None:
 
 
 async def handle_inventory_out_of_stock(body: dict) -> None:
-    async with SessionLocal() as session:
-        order = await _load_order(session, body["order_id"])
-        if order is None:
-            return
-        order.inventory_status = "failed"
-        order.status = "cancelled"
-        payment_id = order.payment_id
-        await session.commit()
+    order = await apply_change(
+        body["order_id"], "inventory.out_of_stock", {"inventory_status": "failed", "status": "cancelled"}
+    )
+    if order is None:
+        return
 
     await rabbitmq.publish(
         "order.updated", {"order_id": body["order_id"], "status": "cancelled", "inventory_status": "failed"}
     )
 
     # Compensating action: the payment already cleared but stock can't cover it, so unwind it.
+    payment_id = order.get("payment_id")
     if payment_id is not None:
         await rabbitmq.publish("payment.refund_requested", {"order_id": body["order_id"], "payment_id": payment_id})
 
 
 async def handle_payment_refunded(body: dict) -> None:
-    async with SessionLocal() as session:
-        order = await _load_order(session, body["order_id"])
-        if order is None:
-            return
-        order.payment_status = "refunded"
-        await session.commit()
+    order = await apply_change(body["order_id"], "payment.refunded", {"payment_status": "refunded"})
+    if order is None:
+        return
 
     await rabbitmq.publish("order.updated", {"order_id": body["order_id"], "payment_status": "refunded"})
 
