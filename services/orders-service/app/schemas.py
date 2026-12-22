@@ -28,8 +28,12 @@ class OrderOut(BaseModel):
     status: str
     payment_status: str
     inventory_status: str
+    # One entry per saga step: {"event": "payment.processed", "changes": {...}, "at": ...}
+    status_history: list[dict] = []
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
+    @classmethod
+    def from_doc(cls, doc: dict) -> "OrderOut":
+        """Mongo keeps the order id in `_id`; the API has always called it `id`."""
+        return cls(id=doc["_id"], **{k: v for k, v in doc.items() if k != "_id"})

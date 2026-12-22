@@ -18,6 +18,27 @@ services:
       retries: 10
     networks: [ghost-net]
 
+  # orders-service's own document store. Orders are naturally document-shaped (nested line
+  # items plus a growing per-order saga timeline), so they live here; payments and inventory
+  # stay in Postgres where money and stock counts get strict relational guarantees.
+  mongo:
+    image: mongo:7.0
+    container_name: ghost-mongo
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+    volumes:
+      - mongodata:/data/db
+    ports:
+      - "27018:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [ghost-net]
+
   redis:
     image: redis:7-alpine
     container_name: ghost-redis
@@ -124,12 +145,13 @@ services:
     container_name: orders-service
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/orders
+      MONGO_URL: mongodb://${MONGO_USER}:${MONGO_PASSWORD}@mongo:27017/?authSource=admin
+      MONGO_DB: orders
       SERVICE_NAME: orders-service
       DEPENDS_ON: payment-service,inventory-service
       GHOST_API_URL: http://ghost-api:8000
     depends_on:
-      postgres: {condition: service_healthy}
+      mongo: {condition: service_healthy}
       rabbitmq: {condition: service_healthy}
       ghost-api: {condition: service_started}
     ports:
@@ -186,3 +208,4 @@ networks:
 volumes:
   pgdata:
   kafkadata:
+  mongodata:

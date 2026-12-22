@@ -1,10 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, HTTPException
 
 from .. import rabbitmq
-from ..db import get_session
-from ..models import Order
+from ..db import apply_change, next_order_id, orders, utcnow
 from ..schemas import OrderCreate, OrderOut, OrderUpdate
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -14,81 +11,91 @@ def _total(items: list[dict]) -> float:
     return round(sum(item["qty"] * item["price"] for item in items), 2)
 
 
+async def _get_or_404(order_id: int) -> dict:
+    order = await orders.find_one({"_id": order_id})
+    if order is None:
+        raise HTTPException(404, "order not found")
+    return order
+
+
 @router.post("", response_model=OrderOut, status_code=201)
-async def create_order(payload: OrderCreate, session: AsyncSession = Depends(get_session)):
+async def create_order(payload: OrderCreate):
     items = [item.model_dump() for item in payload.items]
-    order = Order(
-        customer_name=payload.customer_name,
-        items=items,
-        total_amount=_total(items),
-    )
-    session.add(order)
-    await session.commit()
-    await session.refresh(order)
+    now = utcnow()
+    order = {
+        "_id": await next_order_id(),
+        "customer_name": payload.customer_name,
+        "items": items,  # nested directly in the order document — no separate table, no join
+        "total_amount": _total(items),
+        "status": "pending",
+        "payment_status": "pending",
+        "inventory_status": "pending",
+        "payment_id": None,
+        "status_history": [{"event": "order.created", "changes": {"status": "pending"}, "at": now}],
+        "created_at": now,
+        "updated_at": now,
+    }
+    await orders.insert_one(order)
 
     await rabbitmq.publish(
         "order.created",
         {
-            "order_id": order.id,
-            "customer_name": order.customer_name,
+            "order_id": order["_id"],
+            "customer_name": order["customer_name"],
             "items": items,
-            "total_amount": order.total_amount,
+            "total_amount": order["total_amount"],
         },
     )
-    return order
+    return OrderOut.from_doc(order)
 
 
 @router.get("", response_model=list[OrderOut])
-async def list_orders(session: AsyncSession = Depends(get_session)):
-    orders = (await session.execute(select(Order).order_by(Order.created_at.desc()))).scalars().all()
-    return orders
+async def list_orders():
+    docs = await orders.find().sort("created_at", -1).to_list(length=None)
+    return [OrderOut.from_doc(d) for d in docs]
 
 
 @router.get("/{order_id}", response_model=OrderOut)
-async def get_order(order_id: int, session: AsyncSession = Depends(get_session)):
-    order = await session.get(Order, order_id)
-    if order is None:
-        raise HTTPException(404, "order not found")
-    return order
+async def get_order(order_id: int):
+    return OrderOut.from_doc(await _get_or_404(order_id))
 
 
 @router.patch("/{order_id}", response_model=OrderOut)
-async def update_order(order_id: int, payload: OrderUpdate, session: AsyncSession = Depends(get_session)):
-    order = await session.get(Order, order_id)
-    if order is None:
-        raise HTTPException(404, "order not found")
-    if order.status != "pending":
-        raise HTTPException(409, "only pending orders can be edited")
-
+async def update_order(order_id: int, payload: OrderUpdate):
+    changes: dict = {}
     if payload.customer_name is not None:
-        order.customer_name = payload.customer_name
+        changes["customer_name"] = payload.customer_name
     if payload.items is not None:
         items = [item.model_dump() for item in payload.items]
-        order.items = items
-        order.total_amount = _total(items)
+        changes["items"] = items
+        changes["total_amount"] = _total(items)
 
-    await session.commit()
-    await session.refresh(order)
-    await rabbitmq.publish("order.updated", {"order_id": order.id, "status": order.status})
-    return order
+    if not changes:
+        return OrderOut.from_doc(await _get_or_404(order_id))
+
+    # The "only pending orders can be edited" rule is part of the match itself, so the check and
+    # the write happen as one atomic operation — a payment confirmation landing between them can't
+    # slip through the way a separate read-then-write could.
+    order = await apply_change(order_id, "order.edited", changes, only_if={"status": "pending"})
+    if order is None:
+        await _get_or_404(order_id)  # raises 404 if it doesn't exist at all
+        raise HTTPException(409, "only pending orders can be edited")
+
+    await rabbitmq.publish("order.updated", {"order_id": order["_id"], "status": order["status"]})
+    return OrderOut.from_doc(order)
 
 
 @router.post("/{order_id}/cancel", response_model=OrderOut)
-async def cancel_order(order_id: int, session: AsyncSession = Depends(get_session)):
-    order = await session.get(Order, order_id)
+async def cancel_order(order_id: int):
+    order = await apply_change(order_id, "order.cancelled", {"status": "cancelled"})
     if order is None:
         raise HTTPException(404, "order not found")
-    order.status = "cancelled"
-    await session.commit()
-    await session.refresh(order)
-    await rabbitmq.publish("order.cancelled", {"order_id": order.id})
-    return order
+    await rabbitmq.publish("order.cancelled", {"order_id": order["_id"]})
+    return OrderOut.from_doc(order)
 
 
 @router.delete("/{order_id}", status_code=204)
-async def delete_order(order_id: int, session: AsyncSession = Depends(get_session)):
-    order = await session.get(Order, order_id)
-    if order is None:
+async def delete_order(order_id: int):
+    result = await orders.delete_one({"_id": order_id})
+    if result.deleted_count == 0:
         raise HTTPException(404, "order not found")
-    await session.delete(order)
-    await session.commit()
